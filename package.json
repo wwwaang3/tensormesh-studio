@@ -1,0 +1,21 @@
+{
+  "name": "tensormesh-studio",
+  "version": "1.0.0",
+  "description": "TensorMesh Studio — Fault-Tolerant Multi-Subnet DAG Router & Orchestrator across 6 Live Bittensor Subnets",
+  "type": "module",
+  "private": true,
+  "license": "MIT",
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "build": "tsc -p tsconfig.json",
+    "test": "node --experimental-strip-types --test test/*.test.ts",
+    "verify:finney": "node scripts/verify-finney.mjs",
+    "demo:cli": "node --experimental-strip-types src/cli.ts",
+    "ui:check": "node --check docs/app.js",
+    "ui:serve": "python3 -m http.server 4174 --directory docs"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.0",
+    "typescript": "^5.8.3"
+  }
+}
