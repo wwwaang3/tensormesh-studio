@@ -209,21 +209,21 @@ export function createScaleReader(buf) {
     const mode = first & 0x03;
     if (mode === 0) {
       off += 1;
-      return BigInt(first >> 2);
+      return BigInt(first >>> 2);
     }
     if (mode === 1) {
       ensure(2);
       const v = buf.readUInt16LE(off);
       off += 2;
-      return BigInt(v >> 2);
+      return BigInt(v >>> 2);
     }
     if (mode === 2) {
       ensure(4);
       const v = buf.readUInt32LE(off);
       off += 4;
-      return BigInt(v >> 2);
+      return BigInt(v) >> 2n;
     }
-    const len = (first >> 2) + 4;
+    const len = (first >>> 2) + 4;
     if (len > 67) {
       throw new Error(`SCALE compact integer length overflow: ${len}`);
     }

@@ -2,11 +2,11 @@
   "use strict";
 
   const SNAPSHOT = window.__FINNEY_SNAPSHOT__ || {
-    substrateBlockNumber: 9848194,
+    substrateBlockNumber: 9850065,
     evmChainId: 964,
-    payloadBytes: 62810,
-    payloadSha256: "c6a2e4600510d0a1be6eefa8c2c7582bf6149ba375563d26732ccb93ed82be6a",
-    totalActiveSubnets: 147,
+    payloadBytes: 62964,
+    payloadSha256: "2f391f74b45a27783bc83c7c019795556dd1e42ea590ce71760812a9c66e7387",
+    totalActiveSubnets: 148,
     integratedSubnets: [],
   };
 
@@ -192,13 +192,20 @@
     return h1.toString(16).padStart(8, "0").repeat(8);
   }
 
-  function detInt(seed, min, max) {
+  async function detInt(seed, min, max) {
+    const span = Math.max(1, max - min + 1);
+    if (window.crypto && window.crypto.subtle) {
+      const buf = new TextEncoder().encode(seed);
+      const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", buf));
+      const n = new DataView(digest.buffer, digest.byteOffset, digest.byteLength).getUint32(0, false);
+      return min + (n % span);
+    }
     let h = 2166136261;
     for (let i = 0; i < seed.length; i++) {
       h ^= seed.charCodeAt(i);
       h = Math.imul(h, 16777619) >>> 0;
     }
-    return min + (h % Math.max(1, max - min + 1));
+    return min + (h % span);
   }
 
   function buildWaves(wf) {
@@ -306,7 +313,7 @@
             attempts.push(att); allAttempts.push(att);
             continue;
           }
-          const jitter = detInt(`${wf.id}:${node.id}:${c.netuid}:${query}`, -35, 60);
+          const jitter = await detInt(`${wf.id}:${node.id}:${c.netuid}:${query}`, -35, 65);
           const lat = Math.max(95, meta.baseLatencyMs + jitter + (c.isPrimary ? 0 : 45));
           h.totalCalls += 1; h.consecutiveFailures = 0; h.state = "closed"; h.lastError = null;
           h.emaLatencyMs = Math.round(0.35 * lat + 0.65 * h.emaLatencyMs);
@@ -446,8 +453,8 @@
     document.getElementById("stat-integrity").textContent = receipt.status === "failed" ? "FAILED" : "VERIFIED";
 
     const bonusChip = document.getElementById("wf-bonus-chip");
-    bonusChip.textContent = receipt.qualifiesFivePlusBonus ? "5+ Subnet Bonus: QUALIFIED" : "5+ Subnet Bonus: <5 active";
-    bonusChip.className = "chip " + (receipt.qualifiesFivePlusBonus ? "chip-emerald" : "chip-amber");
+    bonusChip.textContent = `${receipt.uniqueSubnetCount} / 6 Active Subnets`;
+    bonusChip.className = "chip " + (receipt.uniqueSubnetCount >= 5 ? "chip-emerald" : "chip-amber");
 
     const statusChip = document.getElementById("dag-status-chip");
     statusChip.textContent = `Status: ${receipt.status}`;

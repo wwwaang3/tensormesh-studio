@@ -88,8 +88,27 @@ test("Finney live snapshot verifies all 6 real subnets with exact SCALE match", 
   for (const s of snapshot.integratedSubnets) {
     assert.equal(s.verifiedLive, true);
     assert.ok(s.taoIn > 1000, `SN${s.netuid} taoIn should be > 1000 TAO`);
+    assert.ok(s.alphaIn > 0, `SN${s.netuid} alphaIn should be > 0`);
+    assert.ok(s.alphaOut > 0, `SN${s.netuid} alphaOut should be > 0`);
+    assert.ok(s.spotPriceTao > 0, `SN${s.netuid} spotPriceTao should be > 0`);
+    assert.ok(s.taoInEmissionPerBlock >= 0, `SN${s.netuid} taoInEmissionPerBlock must be non-negative`);
+    assert.ok(s.alphaInEmissionPerBlock >= 0, `SN${s.netuid} alphaInEmissionPerBlock must be non-negative`);
+    assert.ok(s.alphaOutEmissionPerBlock >= 0, `SN${s.netuid} alphaOutEmissionPerBlock must be non-negative (got ${s.alphaOutEmissionPerBlock})`);
+    assert.ok(s.pendingAlphaEmission >= 0, `SN${s.netuid} pendingAlphaEmission must be non-negative (got ${s.pendingAlphaEmission})`);
     assert.ok(s.name.length > 0);
   }
+});
+
+test("SCALE compact mode 2 decodes >= 2^29 values as unsigned positive BigInt", () => {
+  // 1_000_000_000 (1.0 TAO in rao) => (1_000_000_000n << 2n) | 2n = 0xee6b2802
+  const oneTao = Buffer.from([0x02, 0x28, 0x6b, 0xee]);
+  assert.equal(verifyFinney.createScaleReader(oneTao).readCompact(), 1_000_000_000n);
+  // Max mode-2 compact: (2^30 - 1) = 1_073_741_823 => 0xfffffffe
+  const maxMode2 = Buffer.from([0xfe, 0xff, 0xff, 0xff]);
+  assert.equal(verifyFinney.createScaleReader(maxMode2).readCompact(), 1_073_741_823n);
+  // 2^29 = 536_870_912 => 0x80000002 (used to wrap negative under signed >> 2)
+  const signBitBoundary = Buffer.from([0x02, 0x00, 0x00, 0x80]);
+  assert.equal(verifyFinney.createScaleReader(signBitBoundary).readCompact(), 536_870_912n);
 });
 
 test("Topological wave builder orders dependencies cleanly and runs root nodes in parallel", () => {
