@@ -23,6 +23,7 @@
       content="One DAG router across 6 real Bittensor subnets: Finney live SCALE telemetry, circuit breakers, fault-injected failover, and SHA-256 trace receipts."
     />
     <meta name="twitter:image" content="https://wwwaang3.github.io/tensormesh-studio/media/01-dag-studio.jpg" />
+    <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 28 28' fill='none'%3E%3Crect width='28' height='28' rx='7' fill='%23050811'/%3E%3Cpath d='M14 8.2V11M8.2 14H11M17 14H19.8M12.2 16.5L10.7 20M15.8 16.5L17.3 20M7.5 12L12 7.5M20.5 12L16 7.5' stroke='%2394A3B8' stroke-width='1.5' stroke-linecap='round'/%3E%3Ccircle cx='14' cy='5.5' r='2.7' fill='%2322D3EE'/%3E%3Ccircle cx='5.5' cy='14' r='2.7' fill='%23A78BFA'/%3E%3Ccircle cx='22.5' cy='14' r='2.7' fill='%2334D399'/%3E%3Ccircle cx='9.5' cy='22.5' r='2.7' fill='%2338BDF8'/%3E%3Ccircle cx='18.5' cy='22.5' r='2.7' fill='%23C084FC'/%3E%3Ccircle cx='14' cy='14' r='3' fill='%23050811' stroke='%2322D3EE' stroke-width='2'/%3E%3C/svg%3E" />
     <link rel="stylesheet" href="./styles.css" />
   </head>
   <body>
@@ -50,7 +51,7 @@
       <div class="header-badges">
         <span class="pill pill-cyan">Finney · Chain 964</span>
         <span class="pill pill-emerald">6 Live Subnets · +10 Bonus Ready</span>
-        <span class="pill pill-violet" id="hdr-block-pill">Block #9,841,265</span>
+        <span class="pill pill-violet" id="hdr-block-pill">Block #9,848,194</span>
         <span class="pill pill-muted">Sim Inference · $0.00 Spend</span>
       </div>
     </header>
@@ -107,7 +108,7 @@
         </div>
 
         <div class="query-bar">
-          <input id="wf-query" class="query-input" type="text" value="Evaluate lending vault upgrade security, governance risk, and liquidity health" aria-label="Workflow prompt" />
+          <input id="wf-query" class="query-input" type="text" maxlength="4096" value="Evaluate lending vault upgrade security, governance risk, and liquidity health" aria-label="Workflow prompt" />
           <span class="chip chip-emerald" id="wf-bonus-chip">5+ Subnet Bonus: QUALIFIED</span>
         </div>
 
@@ -171,7 +172,7 @@
         <div class="toolbar">
           <div class="preset-group">
             <span class="toolbar-label">Finney Telemetry:</span>
-            <span class="chip chip-emerald" id="reg-verified-chip">147 live subnets decoded · 62,863 B exact</span>
+            <span class="chip chip-emerald" id="reg-verified-chip">147 live subnets decoded · 62,810 B exact</span>
           </div>
           <div class="action-group">
             <button class="btn btn-ghost btn-sm" id="btn-reset-breakers">Reset All Breakers</button>
@@ -180,7 +181,7 @@
         </div>
 
         <div class="banner mb-12" id="reg-rpc-banner" style="margin-bottom: 12px;">
-          Snapshot verified read-only via <code>SubnetInfoRuntimeApi_get_all_dynamic_info</code> on Finney block <strong class="mono" id="reg-block">#9841265</strong> (EVM Chain 964). Zero private keys, zero transactions, <strong>$0.00 spent</strong>.
+          Snapshot verified read-only via <code>SubnetInfoRuntimeApi_get_all_dynamic_info</code> on Finney block <strong class="mono" id="reg-block">#9848194</strong> (EVM Chain 964). Zero private keys, zero transactions, <strong>$0.00 spent</strong>.
         </div>
 
         <div class="grid-3" id="subnet-cards"></div>
@@ -188,7 +189,7 @@
         <div class="card mt-14">
           <div class="card-head">
             <h2>On-Chain Metadata &amp; Pool Snapshot</h2>
-            <span class="chip chip-violet" id="reg-sha-chip">SHA-256: efca2e0b404b…</span>
+            <span class="chip chip-violet" id="reg-sha-chip">SHA-256: c6a2e4600510…</span>
           </div>
           <div class="table-wrap">
             <table>
@@ -311,11 +312,11 @@
           <div class="card">
             <div class="card-head">
               <h2>Verification &amp; Test Suite Proof</h2>
-              <span class="chip chip-emerald">13 / 13 Pass · tsc strict</span>
+              <span class="chip chip-emerald">43 / 43 Pass · tsc strict</span>
             </div>
             <div class="summary-kv">
-              <div class="kv-box"><span>Finney Block</span><strong id="proof-block">#9841265</strong></div>
-              <div class="kv-box"><span>SCALE Decode</span><strong id="proof-scale">62,863 / 62,863 B</strong></div>
+              <div class="kv-box"><span>Finney Block</span><strong id="proof-block">#9848194</strong></div>
+              <div class="kv-box"><span>SCALE Decode</span><strong id="proof-scale">62,810 / 62,810 B</strong></div>
               <div class="kv-box"><span>Active Subnets</span><strong id="proof-total-sn">147 subnets</strong></div>
               <div class="kv-box"><span>Real Wallet Spend</span><strong>$0.00</strong></div>
             </div>
@@ -326,18 +327,19 @@
                 </thead>
                 <tbody>
                   <tr><td>Finney live snapshot (6 subnets, exact SCALE)</td><td><span class="chip chip-emerald">PASS</span></td></tr>
-                  <tr><td>Topological wave sort &amp; root parallelism</td><td><span class="chip chip-emerald">PASS</span></td></tr>
-                  <tr><td>Cycle &amp; missing dependency rejection</td><td><span class="chip chip-emerald">PASS</span></td></tr>
+                  <tr><td>DAG wave sort, cycles, dup/proto IDs, depth/size limits</td><td><span class="chip chip-emerald">PASS</span></td></tr>
                   <tr><td>All 3 workflows (5–6 subnets, SLA &amp; budget)</td><td><span class="chip chip-emerald">PASS</span></td></tr>
+                  <tr><td>Wave-parallel budget ledger (no overspend race)</td><td><span class="chip chip-emerald">PASS</span></td></tr>
                   <tr><td>DeFi brief executes all 6 distinct subnets</td><td><span class="chip chip-emerald">PASS</span></td></tr>
-                  <tr><td>SHA-256 receipt tamper detection</td><td><span class="chip chip-emerald">PASS</span></td></tr>
-                  <tr><td>Single-subnet fault reroute (all 6/6)</td><td><span class="chip chip-emerald">PASS</span></td></tr>
+                  <tr><td>SHA-256 tamper, cycle, depth &amp; proto-pollution guards</td><td><span class="chip chip-emerald">PASS</span></td></tr>
+                  <tr><td>Single-subnet fault reroute (all 6/6) &amp; deduped fallbacks</td><td><span class="chip chip-emerald">PASS</span></td></tr>
                   <tr><td>Circuit breaker closed→open→half-open→closed</td><td><span class="chip chip-emerald">PASS</span></td></tr>
-                  <tr><td>Budget guard throws BudgetExceededError</td><td><span class="chip chip-emerald">PASS</span></td></tr>
-                  <tr><td>AllSubnetsFailedError attempt history</td><td><span class="chip chip-emerald">PASS</span></td></tr>
-                  <tr><td>BYOK guard rejects missing API keys</td><td><span class="chip chip-emerald">PASS</span></td></tr>
-                  <tr><td>Latency-EMA ranking penalizes slow nodes</td><td><span class="chip chip-emerald">PASS</span></td></tr>
-                  <tr><td>Deterministic traceId &amp; outputHash replay</td><td><span class="chip chip-emerald">PASS</span></td></tr>
+                  <tr><td>Budget guard (NaN/neg/inf + runtime overage)</td><td><span class="chip chip-emerald">PASS</span></td></tr>
+                  <tr><td>Malformed response failover &amp; adapter timeout race</td><td><span class="chip chip-emerald">PASS</span></td></tr>
+                  <tr><td>AllSubnetsFailedError &amp; empty adapter pool handling</td><td><span class="chip chip-emerald">PASS</span></td></tr>
+                  <tr><td>BYOK key/CRLF guard &amp; SSRF/URL allowlisting</td><td><span class="chip chip-emerald">PASS</span></td></tr>
+                  <tr><td>SCALE bounds, compact EOF, overflow &amp; Option tags</td><td><span class="chip chip-emerald">PASS</span></td></tr>
+                  <tr><td>CLI flag parsing &amp; exit codes (0 / 2)</td><td><span class="chip chip-emerald">PASS</span></td></tr>
                 </tbody>
               </table>
             </div>
@@ -409,7 +411,7 @@
                   <tr><td>One seamless workflow</td><td><code>defi-diligence</code> &amp; <code>incident-memo</code> run <strong>6/6</strong>; <code>contract-patch</code> runs <strong>5/5</strong></td></tr>
                   <tr><td>Reliable routing</td><td>3-state circuit breaker, latency-EMA + pool liquidity weighting, fallback edges</td></tr>
                   <tr><td>Live chain grounding</td><td>Exact byte-for-byte SCALE decode of 147 subnets via Finney RPC (Chain 964)</td></tr>
-                  <tr><td>Reproducible proof</td><td><code>npx tsc --noEmit</code>, <code>13/13</code> tests, SHA-256 tamper-evident receipts</td></tr>
+                  <tr><td>Reproducible proof</td><td><code>npx tsc --noEmit</code>, <code>43/43</code> tests, hardened DAG/router/SCALE/UI</td></tr>
                 </tbody>
               </table>
             </div>
@@ -423,8 +425,8 @@
             <pre class="code-block">npm install
 npm run verify:finney   # Live read-only Finney RPC ($0)
 npx tsc --noEmit        # Strict TypeScript check
-npm test                # 13/13 router, DAG &amp; chaos tests
-npm run demo:cli        # All 3 workflows + SN64 chaos replay
+npm test                # 43/43 hardened DAG, router, SCALE &amp; CLI tests
+npm run demo:cli        # All 3 workflows + SN64 chaos replay (--help)
 npm run ui:serve        # Local static dashboard on :4174</pre>
             <div class="banner banner-amber mt-12">
               <strong>Honest Disclosure:</strong> Subnet identities, liquidity pools (<code>taoIn</code>), spot alpha prices, emissions, and block roots are fetched <strong>live read-only from Bittensor Finney (Chain 964)</strong>. Paid subnet inference endpoints (Chutes, Targon, Desearch, Data Universe, Bitsec.ai, Ridges) are <strong>explicitly simulated deterministically</strong> in CI and this browser demo so <strong>$0.00</strong> is spent. Users may opt into live inference by supplying their own keys in <code>.env</code> (see <code>.env.example</code>).

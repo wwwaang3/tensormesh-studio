@@ -17,7 +17,20 @@ import type {
   SubnetAdapter,
   SubnetNetuid,
 } from "../types.ts";
-import { deterministicInt, getTelemetryByNetuid } from "./base.ts";
+import {
+  deterministicInt,
+  getTelemetryByNetuid,
+  isPlainObject,
+  sanitizeControlChars,
+  validateHttpsUrl,
+} from "./base.ts";
+
+const MAX_BYOK_BYTES = 1_048_576;
+const VALID_EXECUTION_MODES: readonly ExecutionMode[] = [
+  "live-readonly",
+  "byok",
+  "deterministic-sim",
+];
 
 interface SubnetDef {
   netuid: SubnetNetuid;
@@ -39,7 +52,7 @@ interface SubnetDef {
 }
 
 function makeTopicSlug(query: string): string {
-  return query.trim().slice(0, 64) || "bittensor-workflow";
+  return sanitizeControlChars(String(query ?? ""), 64) || "bittensor-workflow";
 }
 
 const SUBNET_DEFS: readonly SubnetDef[] = [
@@ -233,45 +246,111 @@ const SUBNET_DEFS: readonly SubnetDef[] = [
   },
 ];
 
+function redactSecret(message: string, secret: string): string {
+  if (!secret) return message;
+  return message.split(secret).join("[REDACTED]");
+}
+
+async function readBoundedText(res: Response, maxBytes: number): Promise<string> {
+  const lenHeader = res.headers.get("content-length");
+  if (lenHeader) {
+    const declared = Number(lenHeader);
+    if (Number.isFinite(declared) && declared > maxBytes) {
+      throw new Error(`Response body exceeds ${maxBytes} byte limit`);
+    }
+  }
+  if (!res.body) {
+    const text = await res.text();
+    if (Buffer.byteLength(text, "utf8") > maxBytes) {
+      throw new Error(`Response body exceeds ${maxBytes} byte limit`);
+    }
+    return text;
+  }
+  const reader = res.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      total += value.byteLength;
+      if (total > maxBytes) {
+        await reader.cancel();
+        throw new Error(`Response body exceeds ${maxBytes} byte limit`);
+      }
+      chunks.push(value);
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  return Buffer.concat(chunks, total).toString("utf8");
+}
+
 async function invokeByok(
   def: SubnetDef,
   req: AdapterRequest,
-  apiKey: string
+  rawApiKey: string
 ): Promise<AdapterResponse> {
   // Only called when user explicitly selects mode="byok" AND supplies their own key.
   // Never called during default tests, CI, or the browser demo ($0.00 policy).
-  const t0 = performance.now();
-  const res = await fetch(def.byokEndpoint, {
-    method: "POST",
-    headers: {
-      "content-type": "application/json",
-      authorization: `Bearer ${apiKey}`,
-    },
-    body: JSON.stringify({
-      query: req.query,
-      workflowId: req.workflowId,
-      nodeId: req.nodeId,
-      upstream: req.upstreamOutputs,
-    }),
-    signal: AbortSignal.timeout(req.timeoutMs),
-  });
-  if (!res.ok) {
-    throw new Error(`BYOK ${def.name} (SN${def.netuid}) returned HTTP ${res.status}`);
+  const apiKey = rawApiKey.trim();
+  if (!apiKey || /[\r\n\0]/.test(apiKey)) {
+    throw new Error(`Invalid BYOK API key format for SN${def.netuid} ${def.name}`);
   }
-  const raw = (await res.json()) as Record<string, unknown>;
-  const latencyMs = Math.max(1, Math.round(performance.now() - t0));
-  return {
-    netuid: def.netuid,
-    subnetName: def.name,
-    mode: "byok",
-    simulatedInference: false,
-    latencyMs,
-    estimatedCostUsd: def.unitCostUsd,
-    tokensUsed: Number(raw.tokensUsed ?? 800),
-    confidence: 0.9,
-    summary: `Live BYOK response from SN${def.netuid} ${def.name}.`,
-    data: raw,
-  };
+  const endpoint = validateHttpsUrl(def.byokEndpoint);
+  const timeoutMs =
+    Number.isFinite(req.timeoutMs) && req.timeoutMs > 0
+      ? Math.min(60_000, Math.max(100, Math.round(req.timeoutMs)))
+      : 10_000;
+  const t0 = performance.now();
+  try {
+    const res = await fetch(endpoint.href, {
+      method: "POST",
+      redirect: "error",
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${apiKey}`,
+      },
+      body: JSON.stringify({
+        query: sanitizeControlChars(String(req.query ?? ""), 4096),
+        workflowId: req.workflowId,
+        nodeId: req.nodeId,
+        upstream: req.upstreamOutputs,
+      }),
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+    if (!res.ok) {
+      throw new Error(`BYOK ${def.name} (SN${def.netuid}) returned HTTP ${res.status}`);
+    }
+    const text = await readBoundedText(res, MAX_BYOK_BYTES);
+    const raw: unknown = JSON.parse(text);
+    if (!isPlainObject(raw)) {
+      throw new Error(`BYOK ${def.name} (SN${def.netuid}) returned non-object JSON payload`);
+    }
+    let tokensUsed = 800;
+    if (raw.tokensUsed !== undefined) {
+      if (typeof raw.tokensUsed !== "number" || !Number.isFinite(raw.tokensUsed) || raw.tokensUsed < 0) {
+        throw new Error(`BYOK ${def.name} (SN${def.netuid}) returned invalid tokensUsed`);
+      }
+      tokensUsed = raw.tokensUsed;
+    }
+    const latencyMs = Math.max(1, Math.round(performance.now() - t0));
+    return {
+      netuid: def.netuid,
+      subnetName: def.name,
+      mode: "byok",
+      simulatedInference: false,
+      latencyMs,
+      estimatedCostUsd: def.unitCostUsd,
+      tokensUsed,
+      confidence: 0.9,
+      summary: `Live BYOK response from SN${def.netuid} ${def.name}.`,
+      data: raw,
+    };
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    throw new Error(redactSecret(msg, apiKey));
+  }
 }
 
 export function createSubnetAdapters(snapshot?: FinneySnapshot): SubnetAdapter[] {
@@ -288,8 +367,11 @@ export function createSubnetAdapters(snapshot?: FinneySnapshot): SubnetAdapter[]
       docsUrl: def.docsUrl,
       async execute(req: AdapterRequest): Promise<AdapterResponse> {
         const mode: ExecutionMode = req.mode;
+        if (!VALID_EXECUTION_MODES.includes(mode)) {
+          throw new Error(`Unsupported execution mode "${String(mode)}"`);
+        }
         if (mode === "byok") {
-          const key = req.apiKey ?? process.env[def.byokEnvVar];
+          const key = (req.apiKey ?? process.env[def.byokEnvVar] ?? "").trim();
           if (!key) {
             throw new Error(`BYOK mode requested for SN${def.netuid} ${def.name} but ${def.byokEnvVar} is unset`);
           }

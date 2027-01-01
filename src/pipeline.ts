@@ -4,9 +4,16 @@
  * orchestrating 5–6 real Bittensor subnets per run (Track 3 "+10 bonus" criterion).
  */
 import crypto from "node:crypto";
-import { sha256Hex } from "./adapters/base.ts";
+import {
+  isDangerousKey,
+  isPlainObject,
+  sanitizeControlChars,
+  sha256Hex,
+} from "./adapters/base.ts";
 import { TensorMeshRouter } from "./router.ts";
+import type { BudgetLedger } from "./router.ts";
 import type {
+  DagNodeSpec,
   ExecutionMode,
   FinneySnapshot,
   HopTrace,
@@ -14,6 +21,11 @@ import type {
   TraceReceipt,
   WorkflowSpec,
 } from "./types.ts";
+
+const MAX_DAG_NODES = 64;
+const MAX_DAG_DEPTH = 32;
+const MAX_QUERY_LENGTH = 4096;
+const VALID_MODES: readonly ExecutionMode[] = ["live-readonly", "byok", "deterministic-sim"];
 
 export const WORKFLOWS: readonly WorkflowSpec[] = [
   {
@@ -236,19 +248,58 @@ export const WORKFLOWS: readonly WorkflowSpec[] = [
 ];
 
 export function getWorkflow(id: WorkflowSpec["id"]): WorkflowSpec {
+  if (typeof id !== "string") throw new Error(`Unknown workflow id: ${String(id)}`);
   const wf = WORKFLOWS.find((w) => w.id === id);
   if (!wf) throw new Error(`Unknown workflow id: ${id}`);
   return wf;
 }
 
 /**
- * Computes topological execution waves (parallel batches) and detects cycles
- * or missing dependency references strictly.
+ * Computes topological execution waves (parallel batches) and strictly rejects
+ * empty graphs, duplicate/unsafe node IDs, oversized graphs, self-deps,
+ * missing dependencies, excessive depth, and cycles.
  */
 export function buildTopologicalWaves(workflow: WorkflowSpec): string[][] {
-  const nodeMap = new Map(workflow.nodes.map((n) => [n.id, n]));
+  if (!workflow || !Array.isArray(workflow.nodes) || workflow.nodes.length === 0) {
+    throw new Error(`Workflow DAG "${workflow?.id ?? "unknown"}" must contain at least one node`);
+  }
+  if (workflow.nodes.length > MAX_DAG_NODES) {
+    throw new Error(
+      `Workflow DAG "${workflow.id}" exceeds maximum node limit (${workflow.nodes.length} > ${MAX_DAG_NODES})`
+    );
+  }
+
+  const nodeMap = new Map<string, DagNodeSpec>();
+  for (const n of workflow.nodes) {
+    if (typeof n.id !== "string" || n.id.trim().length === 0) {
+      throw new Error(`Workflow DAG "${workflow.id}" contains an empty node id`);
+    }
+    if (isDangerousKey(n.id)) {
+      throw new Error(`Workflow DAG "${workflow.id}" uses forbidden node id "${n.id}"`);
+    }
+    if (nodeMap.has(n.id)) {
+      throw new Error(`Duplicate node id "${n.id}" in workflow DAG "${workflow.id}"`);
+    }
+    if (!Array.isArray(n.dependsOn)) {
+      throw new Error(`DAG node "${n.id}" dependsOn must be an array`);
+    }
+    if (!Number.isFinite(n.maxCostUsd) || n.maxCostUsd < 0) {
+      throw new Error(`DAG node "${n.id}" maxCostUsd must be finite and >= 0`);
+    }
+    if (!Number.isFinite(n.maxLatencyMs) || n.maxLatencyMs <= 0) {
+      throw new Error(`DAG node "${n.id}" maxLatencyMs must be finite and > 0`);
+    }
+    nodeMap.set(n.id, n);
+  }
+
   for (const n of workflow.nodes) {
     for (const dep of n.dependsOn) {
+      if (typeof dep !== "string" || isDangerousKey(dep)) {
+        throw new Error(`DAG node "${n.id}" references invalid dependency "${String(dep)}"`);
+      }
+      if (dep === n.id) {
+        throw new Error(`Cycle detected in workflow DAG "${workflow.id}": self-dependency on "${n.id}"`);
+      }
       if (!nodeMap.has(dep)) {
         throw new Error(`DAG node "${n.id}" references missing dependency "${dep}"`);
       }
@@ -267,6 +318,11 @@ export function buildTopologicalWaves(workflow: WorkflowSpec): string[][] {
       throw new Error(`Cycle detected in workflow DAG "${workflow.id}"`);
     }
     waves.push(ready);
+    if (waves.length > MAX_DAG_DEPTH) {
+      throw new Error(
+        `Workflow DAG "${workflow.id}" exceeds maximum topological depth (${MAX_DAG_DEPTH})`
+      );
+    }
     for (const id of ready) {
       remaining.delete(id);
       done.add(id);
@@ -280,8 +336,16 @@ export function computeReceiptHash(receipt: Omit<TraceReceipt, "receiptSha256">)
 }
 
 export function verifyReceiptIntegrity(receipt: TraceReceipt): boolean {
-  const { receiptSha256, ...rest } = receipt;
-  return computeReceiptHash(rest) === receiptSha256;
+  if (!isPlainObject(receipt)) return false;
+  const rawHash = receipt.receiptSha256;
+  if (typeof rawHash !== "string" || !/^[0-9a-f]{64}$/.test(rawHash)) return false;
+  try {
+    const { receiptSha256: _ignored, ...rest } = receipt;
+    const computed = computeReceiptHash(rest as Omit<TraceReceipt, "receiptSha256">);
+    return crypto.timingSafeEqual(Buffer.from(computed, "hex"), Buffer.from(rawHash, "hex"));
+  } catch {
+    return false;
+  }
 }
 
 export async function runWorkflow(params: {
@@ -292,8 +356,24 @@ export async function runWorkflow(params: {
   mode?: ExecutionMode;
 }): Promise<TraceReceipt> {
   const { workflow, router, snapshot } = params;
-  const query = params.query?.trim() || workflow.defaultQuery;
+  if (!Number.isFinite(workflow.budgetCapUsd) || workflow.budgetCapUsd < 0) {
+    throw new RangeError(`Workflow budgetCapUsd must be finite and >= 0`);
+  }
+  if (!Number.isFinite(workflow.slaLatencyMs) || workflow.slaLatencyMs < 0) {
+    throw new RangeError(`Workflow slaLatencyMs must be finite and >= 0`);
+  }
+  if (params.query !== undefined && typeof params.query !== "string") {
+    throw new TypeError("Workflow query must be a string");
+  }
+  const rawTrimmed = (params.query ?? "").trim();
+  if (rawTrimmed.length > MAX_QUERY_LENGTH) {
+    throw new RangeError(`Workflow query exceeds maximum length (${MAX_QUERY_LENGTH})`);
+  }
+  const query = sanitizeControlChars(rawTrimmed, MAX_QUERY_LENGTH) || workflow.defaultQuery;
   const mode: ExecutionMode = params.mode ?? "live-readonly";
+  if (!VALID_MODES.includes(mode)) {
+    throw new RangeError(`Unsupported execution mode "${String(mode)}"`);
+  }
   const startedAt = new Date().toISOString();
 
   const waves = buildTopologicalWaves(workflow);
@@ -306,12 +386,18 @@ export async function runWorkflow(params: {
   let criticalPathLatencyMs = 0;
 
   for (const wave of waves) {
+    const budgetLedger: BudgetLedger = { committedUsd: spentUsd };
     const waveResults = await Promise.all(
       wave.map(async (nodeId) => {
         const node = nodeMap.get(nodeId)!;
         const upstreamOutputs: Record<string, unknown> = {};
         for (const dep of node.dependsOn) {
-          upstreamOutputs[dep] = outputs.get(dep) ?? {};
+          Object.defineProperty(upstreamOutputs, dep, {
+            value: outputs.get(dep) ?? {},
+            enumerable: true,
+            configurable: true,
+            writable: true,
+          });
         }
         const routed = await router.executeHop({
           workflowId: workflow.id,
@@ -321,6 +407,7 @@ export async function runWorkflow(params: {
           mode,
           spentUsdSoFar: spentUsd,
           workflowBudgetUsd: workflow.budgetCapUsd,
+          budgetLedger,
         });
         return { node, routed };
       })
@@ -371,6 +458,15 @@ export async function runWorkflow(params: {
   const traceId = "tm-" + crypto.createHash("sha256").update(traceSeed).digest("hex").slice(0, 12);
 
   const finalNode = workflow.nodes[workflow.nodes.length - 1]!;
+  const outputsByNode: Record<string, unknown> = {};
+  for (const [key, val] of outputs.entries()) {
+    Object.defineProperty(outputsByNode, key, {
+      value: val,
+      enumerable: true,
+      configurable: true,
+      writable: true,
+    });
+  }
   const unsignedReceipt: Omit<TraceReceipt, "receiptSha256"> = {
     traceId,
     schema: "tensormesh.trace/v1",
@@ -398,7 +494,7 @@ export async function runWorkflow(params: {
       terminalNode: finalNode.id,
       terminalSummary: hopsById.get(finalNode.id)?.summary ?? "",
       subnetRoute: orderedHops.map((h) => `SN${h.executedNetuid}(${h.executedSubnetName})`),
-      outputsByNode: Object.fromEntries(outputs.entries()),
+      outputsByNode,
     },
   };
 

@@ -2,10 +2,10 @@
   "use strict";
 
   const SNAPSHOT = window.__FINNEY_SNAPSHOT__ || {
-    substrateBlockNumber: 9841265,
+    substrateBlockNumber: 9848194,
     evmChainId: 964,
-    payloadBytes: 62863,
-    payloadSha256: "efca2e0b404bf3499d5580993b3efbdf78ec120b5de9019f5554351f53ad236a",
+    payloadBytes: 62810,
+    payloadSha256: "c6a2e4600510d0a1be6eefa8c2c7582bf6149ba375563d26732ccb93ed82be6a",
     totalActiveSubnets: 147,
     integratedSubnets: [],
   };
@@ -19,6 +19,50 @@
     4:  { name: "Targon", role: "Confidential TVM Compute & Verifier", stageKind: "verify", baseLatencyMs: 450, unitCostUsd: 0.0039, fallbacks: [64, 60], color: "#c084fc" },
   };
   const NETUIDS = [4, 13, 22, 60, 62, 64];
+  const VALID_FAULTS = new Set(["http-503", "timeout", "rate-limit", "malformed"]);
+  const VALID_STATES = new Set(["closed", "half-open", "open"]);
+  const VALID_TABS = new Set(["studio", "registry", "chaos", "trace", "arch"]);
+  const DANGEROUS_KEYS = new Set(["__proto__", "constructor", "prototype"]);
+  const MAX_QUERY_LENGTH = 4096;
+  const MAX_SORT_DEPTH = 64;
+  const MAX_DAG_DEPTH = 32;
+
+  function isDangerousKey(k) {
+    return DANGEROUS_KEYS.has(k);
+  }
+
+  function safeHttpUrl(raw) {
+    if (typeof raw !== "string" || !raw.trim()) return "";
+    try {
+      const parsed = new URL(raw.trim());
+      if (parsed.protocol !== "https:" && parsed.protocol !== "http:") return "";
+      if (parsed.username || parsed.password) return "";
+      return parsed.href;
+    } catch {
+      return "";
+    }
+  }
+
+  function safeFinite(v, fallback = 0) {
+    const n = Number(v);
+    return Number.isFinite(n) ? n : fallback;
+  }
+
+  function isValidSnapshot(data) {
+    return Boolean(
+      data &&
+      typeof data === "object" &&
+      !Array.isArray(data) &&
+      data.evmChainId === 964 &&
+      Number.isSafeInteger(data.substrateBlockNumber) &&
+      data.substrateBlockNumber > 0 &&
+      Number.isSafeInteger(data.totalActiveSubnets) &&
+      data.totalActiveSubnets >= 0 &&
+      typeof data.payloadSha256 === "string" &&
+      /^[0-9a-f]{64}$/.test(data.payloadSha256) &&
+      Array.isArray(data.integratedSubnets)
+    );
+  }
 
   const WORKFLOWS = {
     "defi-diligence": {
@@ -98,18 +142,42 @@
     return (snapshot.integratedSubnets || []).find((s) => s.netuid === netuid) || {};
   }
 
-  function sortKeys(v) {
-    if (Array.isArray(v)) return v.map(sortKeys);
+  function sortKeys(v, seen = new WeakSet(), depth = 0) {
+    if (depth > MAX_SORT_DEPTH) {
+      throw new RangeError(`Canonical serialization depth exceeds ${MAX_SORT_DEPTH}`);
+    }
+    if (Array.isArray(v)) {
+      if (seen.has(v)) throw new TypeError("Circular reference detected");
+      seen.add(v);
+      try {
+        return v.map((item) => sortKeys(item, seen, depth + 1));
+      } finally {
+        seen.delete(v);
+      }
+    }
     if (v && typeof v === "object") {
-      const out = {};
-      for (const k of Object.keys(v).sort()) out[k] = sortKeys(v[k]);
-      return out;
+      if (seen.has(v)) throw new TypeError("Circular reference detected");
+      seen.add(v);
+      try {
+        const out = {};
+        for (const k of Object.keys(v).sort()) {
+          Object.defineProperty(out, k, {
+            value: sortKeys(v[k], seen, depth + 1),
+            enumerable: true,
+            configurable: true,
+            writable: true,
+          });
+        }
+        return out;
+      } finally {
+        seen.delete(v);
+      }
     }
     return v;
   }
 
   async function sha256Hex(obj) {
-    const str = typeof obj === "string" ? obj : JSON.stringify(sortKeys(obj));
+    const str = obj === undefined ? "undefined" : typeof obj === "string" ? obj : JSON.stringify(sortKeys(obj));
     if (window.crypto && window.crypto.subtle) {
       const buf = new TextEncoder().encode(str);
       const hash = await crypto.subtle.digest("SHA-256", buf);
@@ -134,13 +202,37 @@
   }
 
   function buildWaves(wf) {
-    const map = new Map(wf.nodes.map((n) => [n.id, n]));
+    if (!wf || !Array.isArray(wf.nodes) || wf.nodes.length === 0) {
+      throw new Error("Workflow DAG must contain at least one node");
+    }
+    const map = new Map();
+    for (const n of wf.nodes) {
+      if (typeof n.id !== "string" || !n.id.trim() || isDangerousKey(n.id)) {
+        throw new Error(`Invalid DAG node id "${String(n.id)}"`);
+      }
+      if (map.has(n.id)) {
+        throw new Error(`Duplicate DAG node id "${n.id}"`);
+      }
+      map.set(n.id, n);
+    }
+    for (const n of wf.nodes) {
+      for (const dep of n.dependsOn) {
+        if (dep === n.id) throw new Error(`Cycle detected: self-dependency on "${n.id}"`);
+        if (!map.has(dep)) throw new Error(`Missing dependency "${dep}" on node "${n.id}"`);
+      }
+    }
     const rem = new Set(wf.nodes.map((n) => n.id));
     const done = new Set();
     const waves = [];
     while (rem.size > 0) {
       const ready = [...rem].filter((id) => map.get(id).dependsOn.every((d) => done.has(d)));
+      if (ready.length === 0) {
+        throw new Error(`Cycle detected in workflow DAG "${wf.id}"`);
+      }
       waves.push(ready);
+      if (waves.length > MAX_DAG_DEPTH) {
+        throw new Error(`DAG depth exceeds limit (${MAX_DAG_DEPTH})`);
+      }
       ready.forEach((id) => { rem.delete(id); done.add(id); });
     }
     return waves;
@@ -148,13 +240,14 @@
 
   function scoreCandidate(netuid, isPrimary) {
     const h = health[netuid];
-    if (h.state === "open") return 1000000 + h.emaLatencyMs;
-    const maxTao = Math.max(1, ...(snapshot.integratedSubnets || []).map((s) => s.taoIn || 1));
-    const liq = (getTele(netuid).taoIn || 0) / maxTao;
-    const errRate = h.totalCalls > 0 ? h.totalFailures / h.totalCalls : 0;
+    if (!h) return 1000000;
+    if (h.state === "open") return 1000000 + safeFinite(h.emaLatencyMs, 500);
+    const maxTao = Math.max(1, ...(snapshot.integratedSubnets || []).map((s) => Math.max(0, safeFinite(s.taoIn, 0))));
+    const liq = Math.min(1, Math.max(0, safeFinite(getTele(netuid).taoIn, 0) / maxTao));
+    const errRate = h.totalCalls > 0 ? Math.min(1, h.totalFailures / h.totalCalls) : 0;
     const halfPen = h.state === "half-open" ? (isPrimary ? -2200 : 260) : 0;
     const aff = isPrimary && h.state === "closed" ? -2000 : 0;
-    return Math.round(h.emaLatencyMs + errRate * 900 + halfPen + aff - 80 * liq);
+    return Math.round(safeFinite(h.emaLatencyMs, 500) + errRate * 900 + halfPen + aff - 80 * liq);
   }
 
   function summarizeHop(netuid, node, query, isFallback) {
@@ -184,9 +277,9 @@
       let waveMax = 0;
       for (const nodeId of waves[wi]) {
         const node = nodeMap.get(nodeId);
-        const cands = [node.primaryNetuid, ...node.fallbackNetuids];
-        for (const fb of SUBNET_META[node.primaryNetuid].fallbacks) {
-          if (!cands.includes(fb)) cands.push(fb);
+        const cands = [];
+        for (const id of [node.primaryNetuid, ...node.fallbackNetuids, ...SUBNET_META[node.primaryNetuid].fallbacks]) {
+          if (NETUIDS.includes(id) && !cands.includes(id)) cands.push(id);
         }
         const ranked = cands
           .map((n) => ({ netuid: n, isPrimary: n === node.primaryNetuid, score: scoreCandidate(n, n === node.primaryNetuid) }))
@@ -318,8 +411,9 @@
     for (const n of wf.nodes) {
       const h = hopsById.get(n.id);
       const lit = h && h.wave <= highlightWave;
+      const metaHit = h && lit && !h.failed && SUBNET_META[h.executedNetuid] ? SUBNET_META[h.executedNetuid] : null;
       const stroke = h && lit
-        ? (h.failed ? "#f87171" : h.usedFallback ? "#f59e0b" : SUBNET_META[h.executedNetuid].color)
+        ? (h.failed ? "#f87171" : h.usedFallback ? "#f59e0b" : (metaHit ? metaHit.color : "#22d3ee"))
         : "rgba(148,163,184,0.32)";
       const fill = h && lit ? (h.failed ? "#230c10" : h.usedFallback ? "#1f1708" : "#0e172a") : "#080e1c";
       const badgeText = h && lit
@@ -338,7 +432,7 @@
   }
 
   function escapeHtml(s) {
-    return String(s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+    return String(s ?? "").replace(/[&<>"'`]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;", "`": "&#96;" }[c]));
   }
 
   function updateHeroAndStudio(receipt) {
@@ -364,9 +458,9 @@
     document.getElementById("sum-budget").textContent = `$${receipt.totalCostUsd.toFixed(4)} / $${wf.budgetCapUsd.toFixed(4)}`;
     document.getElementById("sum-traceid").textContent = receipt.traceId;
     document.getElementById("sum-brief").innerHTML = `
-      <strong>Anchor:</strong> Finney Block <code class="mono">#${snapshot.substrateBlockNumber}</code> · SHA-256 <code class="mono">${receipt.receiptSha256.slice(0, 14)}…</code>
+      <strong>Anchor:</strong> Finney Block <code class="mono">#${escapeHtml(snapshot.substrateBlockNumber)}</code> · SHA-256 <code class="mono">${escapeHtml(receipt.receiptSha256.slice(0, 14))}…</code>
       <ul>
-        ${receipt._hopsFull.map((h) => `<li><strong>SN${h.executedNetuid ?? "—"} ${escapeHtml(h.executedSubnetName)}:</strong> ${escapeHtml(h.summary)}</li>`).join("")}
+        ${receipt._hopsFull.map((h) => `<li><strong>SN${escapeHtml(h.executedNetuid ?? "—")} ${escapeHtml(h.executedSubnetName)}:</strong> ${escapeHtml(h.summary)}</li>`).join("")}
       </ul>`;
 
     document.getElementById("hop-count-chip").textContent = `${receipt._hopsFull.length} hops`;
@@ -406,10 +500,10 @@
         </div>
         <div class="hint" style="margin:0">${escapeHtml(m.role)}</div>
         <div class="subnet-metrics">
-          <div><span>TAO Pool</span><strong>${Number(s.taoIn || 0).toLocaleString()} τ</strong></div>
-          <div><span>Alpha Price</span><strong>${Number(s.spotPriceTao || 0).toFixed(5)} τ</strong></div>
-          <div><span>Emit / Blk</span><strong>${Number(s.taoInEmissionPerBlock || 0).toFixed(4)} τ</strong></div>
-          <div><span>EMA Latency</span><strong>${h.emaLatencyMs} ms</strong></div>
+          <div><span>TAO Pool</span><strong>${safeFinite(s.taoIn, 0).toLocaleString()} τ</strong></div>
+          <div><span>Alpha Price</span><strong>${safeFinite(s.spotPriceTao, 0).toFixed(5)} τ</strong></div>
+          <div><span>Emit / Blk</span><strong>${safeFinite(s.taoInEmissionPerBlock, 0).toFixed(4)} τ</strong></div>
+          <div><span>EMA Latency</span><strong>${safeFinite(h.emaLatencyMs, 0)} ms</strong></div>
         </div>
         <div class="subnet-controls">
           <select data-toggle-breaker="${n}">
@@ -417,7 +511,7 @@
             <option value="half-open" ${h.state === "half-open" ? "selected" : ""}>half-open (probe)</option>
             <option value="open" ${h.state === "open" ? "selected" : ""}>open (tripped)</option>
           </select>
-          <span class="chip chip-muted mono">Fails: ${h.totalFailures}</span>
+          <span class="chip chip-muted mono">Fails: ${safeFinite(h.totalFailures, 0)}</span>
         </div>
       </div>`;
     }).join("");
@@ -425,8 +519,10 @@
     cards.querySelectorAll("select[data-toggle-breaker]").forEach((sel) => {
       sel.addEventListener("change", (e) => {
         const netuid = Number(e.target.dataset.toggleBreaker);
-        health[netuid].state = e.target.value;
-        health[netuid].consecutiveFailures = e.target.value === "open" ? 2 : 0;
+        const nextState = e.target.value;
+        if (!NETUIDS.includes(netuid) || !VALID_STATES.has(nextState)) return;
+        health[netuid].state = nextState;
+        health[netuid].consecutiveFailures = nextState === "open" ? 2 : 0;
         renderRegistry();
       });
     });
@@ -436,15 +532,16 @@
       const m = SUBNET_META[n];
       const h = health[n];
       const stCls = h.state === "closed" ? "chip-emerald" : h.state === "half-open" ? "chip-amber" : "chip-red";
-      const src = s.github ? `<a href="${escapeHtml(s.github)}" target="_blank" rel="noreferrer" style="color:var(--cyan)">GitHub ↗</a>` : "Finney";
+      const safeGithub = safeHttpUrl(s.github);
+      const src = safeGithub ? `<a href="${escapeHtml(safeGithub)}" target="_blank" rel="noopener noreferrer" style="color:var(--cyan)">GitHub ↗</a>` : "Finney";
       return `<tr>
         <td class="mono"><strong>SN${n}</strong></td>
         <td><strong>${escapeHtml(s.name || m.name)}</strong><div style="font-size:10.5px;color:var(--muted)">${escapeHtml(m.role)}</div></td>
-        <td class="mono">${Number(s.taoIn || 0).toLocaleString()} TAO</td>
-        <td class="mono">${Number(s.spotPriceTao || 0).toFixed(5)}</td>
-        <td class="mono">${Number(s.taoInEmissionPerBlock || 0).toFixed(4)}</td>
-        <td class="mono">${s.tempo || 360}</td>
-        <td><span class="chip ${stCls} mono">${h.state}</span></td>
+        <td class="mono">${safeFinite(s.taoIn, 0).toLocaleString()} TAO</td>
+        <td class="mono">${safeFinite(s.spotPriceTao, 0).toFixed(5)}</td>
+        <td class="mono">${safeFinite(s.taoInEmissionPerBlock, 0).toFixed(4)}</td>
+        <td class="mono">${safeFinite(s.tempo, 360)}</td>
+        <td><span class="chip ${stCls} mono">${escapeHtml(h.state)}</span></td>
         <td>${src}</td>
       </tr>`;
     }).join("");
@@ -476,8 +573,11 @@
     wrap.querySelectorAll("select[data-fault-netuid]").forEach((sel) => {
       sel.addEventListener("change", (e) => {
         const netuid = Number(e.target.dataset.faultNetuid);
-        if (e.target.value) faults[netuid] = e.target.value;
-        else delete faults[netuid];
+        const val = e.target.value;
+        if (!NETUIDS.includes(netuid)) return;
+        if (val === "") delete faults[netuid];
+        else if (VALID_FAULTS.has(val)) faults[netuid] = val;
+        else return;
         renderChaosPanel(latestReceipt);
       });
     });
@@ -547,32 +647,44 @@
 
   async function runAndRender(animate = false) {
     if (animTimer) { clearInterval(animTimer); animTimer = null; }
-    const query = document.getElementById("wf-query").value.trim() || WORKFLOWS[currentWfId].defaultQuery;
-    const receipt = await executeWorkflow(currentWfId, query);
-    latestReceipt = receipt;
-    const wf = WORKFLOWS[currentWfId];
-    const hopsById = new Map(receipt._hopsFull.map((h) => [h.nodeId, h]));
+    try {
+      const rawQuery = document.getElementById("wf-query").value.trim().slice(0, MAX_QUERY_LENGTH);
+      const query = rawQuery || WORKFLOWS[currentWfId].defaultQuery;
+      const receipt = await executeWorkflow(currentWfId, query);
+      latestReceipt = receipt;
+      const wf = WORKFLOWS[currentWfId];
+      const hopsById = new Map(receipt._hopsFull.map((h) => [h.nodeId, h]));
 
-    updateHeroAndStudio(receipt);
-    renderRegistry();
-    renderChaosPanel(receipt);
-    await renderTracePanel(receipt);
+      updateHeroAndStudio(receipt);
+      renderRegistry();
+      renderChaosPanel(receipt);
+      await renderTracePanel(receipt);
 
-    if (animate) {
-      const maxWave = Math.max(...receipt._hopsFull.map((h) => h.wave));
-      let w = 0;
-      renderDagSvg(wf, hopsById, 0);
-      animTimer = setInterval(() => {
-        w += 1;
-        renderDagSvg(wf, hopsById, w);
-        if (w >= maxWave) { clearInterval(animTimer); animTimer = null; }
-      }, 360);
-    } else {
-      renderDagSvg(wf, hopsById, 99);
+      if (animate) {
+        const maxWave = Math.max(0, ...receipt._hopsFull.map((h) => h.wave));
+        let w = 0;
+        renderDagSvg(wf, hopsById, 0);
+        animTimer = setInterval(() => {
+          w += 1;
+          renderDagSvg(wf, hopsById, w);
+          if (w >= maxWave) { clearInterval(animTimer); animTimer = null; }
+        }, 360);
+      } else {
+        renderDagSvg(wf, hopsById, 99);
+      }
+    } catch (err) {
+      const statusChip = document.getElementById("dag-status-chip");
+      if (statusChip) {
+        statusChip.textContent = "Status: Error";
+        statusChip.className = "chip chip-red";
+      }
+      const brief = document.getElementById("sum-brief");
+      if (brief) brief.textContent = `Execution error: ${err instanceof Error ? err.message : String(err)}`;
     }
   }
 
   function switchTab(tabId) {
+    if (!VALID_TABS.has(tabId)) return;
     document.querySelectorAll(".tab").forEach((b) => {
       const active = b.dataset.tab === tabId;
       b.classList.toggle("active", active);
@@ -589,7 +701,9 @@
 
   document.querySelectorAll("[data-wf]").forEach((btn) => {
     btn.addEventListener("click", () => {
-      currentWfId = btn.dataset.wf;
+      const nextWf = btn.dataset.wf;
+      if (!Object.prototype.hasOwnProperty.call(WORKFLOWS, nextWf) || isDangerousKey(nextWf)) return;
+      currentWfId = nextWf;
       document.querySelectorAll("[data-wf]").forEach((b) => b.classList.toggle("active", b === btn));
       document.getElementById("wf-query").value = WORKFLOWS[currentWfId].defaultQuery;
       runAndRender(true);
@@ -614,17 +728,23 @@
     try {
       const res = await fetch("https://entrypoint-finney.opentensor.ai:443", {
         method: "POST",
+        redirect: "error",
         headers: { "content-type": "application/json" },
         body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "chain_getHeader", params: [] }),
         signal: AbortSignal.timeout(8000),
       });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const j = await res.json();
-      const liveBlk = parseInt(j.result.number, 16);
+      if (!j || j.jsonrpc !== "2.0" || !j.result || typeof j.result.number !== "string" || !/^0x[0-9a-fA-F]+$/.test(j.result.number)) {
+        throw new Error("Malformed JSON-RPC header response");
+      }
+      const liveBlk = Number.parseInt(j.result.number, 16);
+      if (!Number.isSafeInteger(liveBlk) || liveBlk <= 0) throw new Error("Invalid block height");
       banner.className = "banner banner-emerald";
-      banner.innerHTML = `Live Finney RPC responded! Latest head block <strong class="mono">#${liveBlk.toLocaleString()}</strong> (snapshot anchored at <strong class="mono">#${snapshot.substrateBlockNumber.toLocaleString()}</strong>, 147 subnets SCALE-verified).`;
+      banner.innerHTML = `Live Finney RPC responded! Latest head block <strong class="mono">#${escapeHtml(liveBlk.toLocaleString())}</strong> (snapshot anchored at <strong class="mono">#${escapeHtml(snapshot.substrateBlockNumber.toLocaleString())}</strong>, ${escapeHtml(snapshot.totalActiveSubnets)} subnets SCALE-verified).`;
     } catch {
       banner.className = "banner banner-amber";
-      banner.innerHTML = `Browser CORS/network skipped live RPC probe; displaying verified build-time Finney snapshot from block <strong class="mono">#${snapshot.substrateBlockNumber.toLocaleString()}</strong>.`;
+      banner.innerHTML = `Browser CORS/network skipped live RPC probe; displaying verified build-time Finney snapshot from block <strong class="mono">#${escapeHtml(snapshot.substrateBlockNumber.toLocaleString())}</strong>.`;
     }
   });
 
@@ -658,11 +778,14 @@
     setTimeout(() => (btn.textContent = "Copy JSON"), 1200);
   });
 
-  // Boot: try fresh JSON on HTTP, fall back to embedded snapshot-data.js cleanly
+  // Boot: try fresh JSON on HTTP, validate strictly, fall back to embedded snapshot-data.js cleanly
   (async () => {
     try {
       const r = await fetch("./finney-snapshot.json", { cache: "no-store" });
-      if (r.ok) snapshot = await r.json();
+      if (r.ok) {
+        const candidate = await r.json();
+        if (isValidSnapshot(candidate)) snapshot = candidate;
+      }
     } catch {}
     await runAndRender(false);
   })();

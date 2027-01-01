@@ -16,6 +16,11 @@ import { fileURLToPath } from "node:url";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const OUT_PATH = path.resolve(__dirname, "../docs/finney-snapshot.json");
+const SNAPSHOT_JS_PATH = path.resolve(__dirname, "../docs/snapshot-data.js");
+
+const MAX_RPC_BYTES = 5 * 1024 * 1024;
+const MAX_VEC_BYTES = 16 * 1024;
+const MAX_SUBNET_COUNT = 4096;
 
 const RPC_ENDPOINTS = [
   "https://entrypoint-finney.opentensor.ai:443",
@@ -34,19 +39,146 @@ const ROLE_MAP = {
   4: { role: "Confidential TVM Compute & Verifier", stageKind: "verify" },
 };
 
+function isPrivateOrLocalHost(hostname) {
+  const host = hostname.toLowerCase().replace(/^\[|\]$/g, "");
+  if (
+    !host ||
+    host === "localhost" ||
+    host.endsWith(".localhost") ||
+    host.endsWith(".local") ||
+    host.endsWith(".internal") ||
+    host === "0.0.0.0" ||
+    host === "::" ||
+    host === "::1"
+  ) {
+    return true;
+  }
+  const ipv4 = host.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
+  if (ipv4) {
+    const [a, b] = [Number(ipv4[1]), Number(ipv4[2])];
+    if (
+      a === 0 ||
+      a === 10 ||
+      a === 127 ||
+      (a === 169 && b === 254) ||
+      (a === 172 && b >= 16 && b <= 31) ||
+      (a === 192 && b === 168) ||
+      (a === 100 && b >= 64 && b <= 127)
+    ) {
+      return true;
+    }
+  }
+  if (host.includes(":")) {
+    if (
+      host.startsWith("fc") ||
+      host.startsWith("fd") ||
+      host.startsWith("fe80:") ||
+      host.startsWith("::ffff:")
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export function validateRpcUrl(raw) {
+  if (typeof raw !== "string" || raw.trim().length === 0) {
+    throw new Error("Invalid RPC URL: must be non-empty string");
+  }
+  const parsed = new URL(raw);
+  if (parsed.protocol !== "https:") {
+    throw new Error(`Insecure RPC protocol "${parsed.protocol}" rejected`);
+  }
+  if (parsed.username || parsed.password) {
+    throw new Error("RPC URL credentials are not allowed");
+  }
+  if (isPrivateOrLocalHost(parsed.hostname)) {
+    throw new Error(`Blocked non-public RPC host "${parsed.hostname}"`);
+  }
+  return parsed.href;
+}
+
+export function sanitizeHttpUrl(raw) {
+  if (typeof raw !== "string" || raw.trim().length === 0) return "";
+  try {
+    const parsed = new URL(raw.trim());
+    if (parsed.protocol !== "https:" && parsed.protocol !== "http:") return "";
+    if (parsed.username || parsed.password) return "";
+    return parsed.href;
+  } catch {
+    return "";
+  }
+}
+
+async function readBoundedText(res, maxBytes) {
+  const lenHeader = res.headers.get("content-length");
+  if (lenHeader) {
+    const declared = Number(lenHeader);
+    if (Number.isFinite(declared) && declared > maxBytes) {
+      throw new Error(`RPC response exceeds ${maxBytes} byte limit`);
+    }
+  }
+  if (!res.body) {
+    const text = await res.text();
+    if (Buffer.byteLength(text, "utf8") > maxBytes) {
+      throw new Error(`RPC response exceeds ${maxBytes} byte limit`);
+    }
+    return text;
+  }
+  const reader = res.body.getReader();
+  const chunks = [];
+  let total = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      total += value.byteLength;
+      if (total > maxBytes) {
+        await reader.cancel();
+        throw new Error(`RPC response exceeds ${maxBytes} byte limit`);
+      }
+      chunks.push(value);
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  return Buffer.concat(chunks, total).toString("utf8");
+}
+
+function writeAtomic(filePath, contents) {
+  const tmpPath = `${filePath}.tmp-${process.pid}`;
+  fs.writeFileSync(tmpPath, contents, "utf8");
+  fs.renameSync(tmpPath, filePath);
+}
+
 async function rpcCall(method, params = [], timeoutMs = 20000) {
+  const safeTimeout =
+    Number.isFinite(timeoutMs) && timeoutMs > 0
+      ? Math.min(60_000, Math.max(500, Math.round(timeoutMs)))
+      : 20_000;
   let lastErr = null;
-  for (const url of RPC_ENDPOINTS) {
+  for (const rawUrl of RPC_ENDPOINTS) {
     try {
+      const url = validateRpcUrl(rawUrl);
       const res = await fetch(url, {
         method: "POST",
+        redirect: "error",
         headers: { "content-type": "application/json" },
         body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
-        signal: AbortSignal.timeout(timeoutMs),
+        signal: AbortSignal.timeout(safeTimeout),
       });
       if (!res.ok) throw new Error(`HTTP ${res.status} from ${url}`);
-      const json = await res.json();
-      if (json.error) throw new Error(`RPC error ${json.error.code}: ${json.error.message}`);
+      const text = await readBoundedText(res, MAX_RPC_BYTES);
+      const json = JSON.parse(text);
+      if (!json || typeof json !== "object" || Array.isArray(json) || json.jsonrpc !== "2.0") {
+        throw new Error(`Malformed JSON-RPC envelope from ${url}`);
+      }
+      if (json.error) {
+        throw new Error(`RPC error ${json.error.code}: ${json.error.message}`);
+      }
+      if (!("result" in json) || json.result === undefined) {
+        throw new Error(`Missing JSON-RPC result field for ${method} from ${url}`);
+      }
       return { url, result: json.result };
     } catch (err) {
       lastErr = err;
@@ -55,33 +187,47 @@ async function rpcCall(method, params = [], timeoutMs = 20000) {
   throw lastErr ?? new Error("All Finney RPC endpoints failed");
 }
 
-function createScaleReader(buf) {
+export function createScaleReader(buf) {
+  if (!Buffer.isBuffer(buf)) {
+    throw new TypeError("SCALE reader expects a Buffer");
+  }
   let off = 0;
+  const ensure = (n) => {
+    if (!Number.isInteger(n) || n < 0 || off + n > buf.length) {
+      throw new Error(`SCALE EOF at ${off}+${n}/${buf.length}`);
+    }
+  };
   const readBytes = (n) => {
-    if (off + n > buf.length) throw new Error(`SCALE EOF at ${off}+${n}/${buf.length}`);
+    ensure(n);
     const slice = buf.subarray(off, off + n);
     off += n;
     return slice;
   };
   const readCompact = () => {
+    ensure(1);
     const first = buf[off];
-    if (first === undefined) throw new Error(`SCALE compact EOF at ${off}`);
     const mode = first & 0x03;
     if (mode === 0) {
       off += 1;
       return BigInt(first >> 2);
     }
     if (mode === 1) {
+      ensure(2);
       const v = buf.readUInt16LE(off);
       off += 2;
       return BigInt(v >> 2);
     }
     if (mode === 2) {
+      ensure(4);
       const v = buf.readUInt32LE(off);
       off += 4;
       return BigInt(v >> 2);
     }
     const len = (first >> 2) + 4;
+    if (len > 67) {
+      throw new Error(`SCALE compact integer length overflow: ${len}`);
+    }
+    ensure(1 + len);
     off += 1;
     let val = 0n;
     for (let i = 0; i < len; i++) {
@@ -90,11 +236,25 @@ function createScaleReader(buf) {
     off += len;
     return val;
   };
-  const readVecU8 = () => readBytes(Number(readCompact()));
+  const readBoundedLen = () => {
+    const rawLen = readCompact();
+    const maxAvail = BigInt(Math.min(buf.length - off, MAX_VEC_BYTES));
+    if (rawLen < 0n || rawLen > maxAvail) {
+      throw new Error(`SCALE vector length out of bounds: ${rawLen} > ${maxAvail}`);
+    }
+    return Number(rawLen);
+  };
+  const readVecU8 = () => readBytes(readBoundedLen());
   const readVecCompactU8 = () => {
-    const len = Number(readCompact());
+    const len = readBoundedLen();
     const out = Buffer.alloc(len);
-    for (let i = 0; i < len; i++) out[i] = Number(readCompact());
+    for (let i = 0; i < len; i++) {
+      const byteVal = readCompact();
+      if (byteVal < 0n || byteVal > 255n) {
+        throw new Error(`SCALE compact<u8> out of range: ${byteVal}`);
+      }
+      out[i] = Number(byteVal);
+    }
     return out;
   };
   const readU8 = () => readBytes(1)[0];
@@ -103,7 +263,11 @@ function createScaleReader(buf) {
     let val = 0n;
     for (let i = 0; i < 16; i++) val |= BigInt(b[i]) << BigInt(8 * i);
     if (val >= 1n << 127n) val -= 1n << 128n;
-    return Number(val) / Number(1n << 32n);
+    const num = Number(val) / Number(1n << 32n);
+    if (!Number.isFinite(num)) {
+      throw new Error("SCALE I96F32 decoded to non-finite value");
+    }
+    return num;
   };
   return {
     get offset() { return off; },
@@ -117,14 +281,40 @@ function createScaleReader(buf) {
   };
 }
 
-function decodeAllDynamicInfo(hexPayload) {
-  const buf = Buffer.from(hexPayload.startsWith("0x") ? hexPayload.slice(2) : hexPayload, "hex");
+export function decodeAllDynamicInfo(hexPayload) {
+  if (typeof hexPayload !== "string") {
+    throw new TypeError("SCALE payload must be a hex string");
+  }
+  const cleanHex = hexPayload.startsWith("0x") ? hexPayload.slice(2) : hexPayload;
+  if (cleanHex.length === 0 || cleanHex.length % 2 !== 0 || !/^[0-9a-fA-F]+$/.test(cleanHex)) {
+    throw new Error("Malformed hex SCALE payload");
+  }
+  const buf = Buffer.from(cleanHex, "hex");
   const r = createScaleReader(buf);
-  const count = Number(r.readCompact());
+  const rawCount = r.readCompact();
+  const maxCount = BigInt(Math.min(buf.length - r.offset, MAX_SUBNET_COUNT));
+  if (rawCount < 0n || rawCount > maxCount) {
+    throw new Error(`SCALE subnet count out of bounds: ${rawCount} > ${maxCount}`);
+  }
+  const count = Number(rawCount);
   const subnets = [];
+  const seenNetuids = new Set();
+
   for (let i = 0; i < count; i++) {
-    if (r.readU8() === 0) continue;
-    const netuid = Number(r.readCompact());
+    const optionTag = r.readU8();
+    if (optionTag === 0) continue;
+    if (optionTag !== 1) {
+      throw new Error(`Invalid SCALE Option discriminant ${optionTag} at slot ${i}`);
+    }
+    const netuidBig = r.readCompact();
+    if (netuidBig > BigInt(Number.MAX_SAFE_INTEGER)) {
+      throw new Error(`SCALE netuid overflow: ${netuidBig}`);
+    }
+    const netuid = Number(netuidBig);
+    if (seenNetuids.has(netuid)) {
+      throw new Error(`Duplicate subnet netuid ${netuid} in SCALE payload`);
+    }
+    seenNetuids.add(netuid);
     const ownerHotkeyHex = "0x" + r.readBytes(32).toString("hex");
     const ownerColdkeyHex = "0x" + r.readBytes(32).toString("hex");
     const rawName = r.readVecCompactU8().toString("utf8");
@@ -144,6 +334,9 @@ function decodeAllDynamicInfo(hexPayload) {
     const subnetVolumeRao = r.readCompact();
     const networkRegisteredAt = Number(r.readCompact());
     const hasId = r.readU8();
+    if (hasId !== 0 && hasId !== 1) {
+      throw new Error(`Invalid SCALE identity Option discriminant ${hasId} for SN${netuid}`);
+    }
     let identity = null;
     if (hasId === 1) {
       identity = {
@@ -162,6 +355,27 @@ function decodeAllDynamicInfo(hexPayload) {
     const alphaIn = Number(alphaInRao) / 1e9;
     const alphaOut = Number(alphaOutRao) / 1e9;
     const spotPriceTao = alphaIn > 0 ? taoIn / alphaIn : 0;
+    const taoInEmissionPerBlock = Number(taoInEmissionRao) / 1e9;
+    const alphaInEmissionPerBlock = Number(alphaInEmissionRao) / 1e9;
+    const alphaOutEmissionPerBlock = Number(alphaOutEmissionRao) / 1e9;
+    const pendingAlphaEmission = Number(pendingAlphaEmissionRao) / 1e9;
+    const subnetVolumeTao = Number(subnetVolumeRao) / 1e9;
+
+    const numericFields = [
+      taoIn,
+      alphaIn,
+      alphaOut,
+      spotPriceTao,
+      movingPriceTao,
+      taoInEmissionPerBlock,
+      alphaInEmissionPerBlock,
+      alphaOutEmissionPerBlock,
+      pendingAlphaEmission,
+      subnetVolumeTao,
+    ];
+    if (numericFields.some((n) => !Number.isFinite(n))) {
+      throw new Error(`Non-finite decoded telemetry value for SN${netuid}`);
+    }
 
     subnets.push({
       netuid,
@@ -178,14 +392,14 @@ function decodeAllDynamicInfo(hexPayload) {
       alphaOut: Number(alphaOut.toFixed(2)),
       spotPriceTao: Number(spotPriceTao.toFixed(6)),
       movingPriceTao: Number(movingPriceTao.toFixed(6)),
-      taoInEmissionPerBlock: Number((Number(taoInEmissionRao) / 1e9).toFixed(6)),
-      alphaInEmissionPerBlock: Number((Number(alphaInEmissionRao) / 1e9).toFixed(6)),
-      alphaOutEmissionPerBlock: Number((Number(alphaOutEmissionRao) / 1e9).toFixed(6)),
-      pendingAlphaEmission: Number((Number(pendingAlphaEmissionRao) / 1e9).toFixed(4)),
-      subnetVolumeTao: Number((Number(subnetVolumeRao) / 1e9).toFixed(2)),
+      taoInEmissionPerBlock: Number(taoInEmissionPerBlock.toFixed(6)),
+      alphaInEmissionPerBlock: Number(alphaInEmissionPerBlock.toFixed(6)),
+      alphaOutEmissionPerBlock: Number(alphaOutEmissionPerBlock.toFixed(6)),
+      pendingAlphaEmission: Number(pendingAlphaEmission.toFixed(4)),
+      subnetVolumeTao: Number(subnetVolumeTao.toFixed(2)),
       networkRegisteredAt,
-      github: identity?.github || "",
-      url: identity?.url || "",
+      github: sanitizeHttpUrl(identity?.github || ""),
+      url: sanitizeHttpUrl(identity?.url || ""),
       description: (identity?.description || "").replace(/\s+/g, " ").trim(),
     });
   }
@@ -197,6 +411,24 @@ function decodeAllDynamicInfo(hexPayload) {
     exactByteMatch: r.offset === r.length,
     subnets,
   };
+}
+
+function parseHexQuantity(raw, label) {
+  if (typeof raw !== "string" || !/^0x[0-9a-fA-F]+$/.test(raw)) {
+    throw new Error(`Invalid hex quantity for ${label}: ${String(raw)}`);
+  }
+  const value = Number.parseInt(raw, 16);
+  if (!Number.isSafeInteger(value) || value < 0) {
+    throw new Error(`Out-of-range hex quantity for ${label}: ${raw}`);
+  }
+  return value;
+}
+
+function validateHexHash(raw, label) {
+  if (typeof raw !== "string" || !/^0x[0-9a-fA-F]{64}$/.test(raw)) {
+    throw new Error(`Invalid 32-byte hex hash for ${label}: ${String(raw)}`);
+  }
+  return raw;
 }
 
 async function main() {
@@ -211,6 +443,13 @@ async function main() {
     rpcCall("chain_getHeader"),
     rpcCall("state_call", ["SubnetInfoRuntimeApi_get_all_dynamic_info", "0x"], 30000),
   ]);
+
+  if (typeof chainRes.result !== "string" || typeof verRes.result !== "string") {
+    throw new Error("Malformed chain/version RPC response");
+  }
+  if (!headerRes.result || typeof headerRes.result !== "object" || Array.isArray(headerRes.result)) {
+    throw new Error("Malformed chain_getHeader response");
+  }
 
   const probeLatencyMs = Math.round(performance.now() - t0);
   const decoded = decodeAllDynamicInfo(dynRes.result);
@@ -234,9 +473,18 @@ async function main() {
     .update(dynRes.result)
     .digest("hex");
 
-  const blockNumber = parseInt(headerRes.result.number, 16);
-  const evmBlockNumber = parseInt(evmBlockRes.result, 16);
-  const evmChainId = parseInt(evmIdRes.result, 16);
+  const blockNumber = parseHexQuantity(headerRes.result.number, "chain_getHeader.number");
+  const evmBlockNumber = parseHexQuantity(evmBlockRes.result, "eth_blockNumber");
+  const evmChainId = parseHexQuantity(evmIdRes.result, "eth_chainId");
+  const parentHash = validateHexHash(headerRes.result.parentHash, "chain_getHeader.parentHash");
+  const stateRoot = validateHexHash(headerRes.result.stateRoot, "chain_getHeader.stateRoot");
+
+  if (evmChainId !== 964) {
+    throw new Error(`Unexpected EVM chain ID ${evmChainId} (expected Bittensor Finney 964)`);
+  }
+  if (blockNumber <= 0 || evmBlockNumber <= 0) {
+    throw new Error(`Unexpected block height: substrate=${blockNumber} evm=${evmBlockNumber}`);
+  }
 
   const snapshot = {
     schema: "tensormesh.finney.snapshot/v1",
@@ -248,8 +496,8 @@ async function main() {
     evmChainId,
     evmBlockNumber,
     substrateBlockNumber: blockNumber,
-    parentHash: headerRes.result.parentHash,
-    stateRoot: headerRes.result.stateRoot,
+    parentHash,
+    stateRoot,
     probeLatencyMs,
     runtimeCall: "SubnetInfoRuntimeApi_get_all_dynamic_info",
     payloadBytes: decoded.bytesTotal,
@@ -264,7 +512,8 @@ async function main() {
   };
 
   fs.mkdirSync(path.dirname(OUT_PATH), { recursive: true });
-  fs.writeFileSync(OUT_PATH, JSON.stringify(snapshot, null, 2) + "\n");
+  writeAtomic(OUT_PATH, JSON.stringify(snapshot, null, 2) + "\n");
+  writeAtomic(SNAPSHOT_JS_PATH, `window.__FINNEY_SNAPSHOT__ = ${JSON.stringify(snapshot)};\n`);
 
   console.log(`Finney live check OK (${probeLatencyMs} ms)`);
   console.log(`  Chain: ${snapshot.chain} | EVM Chain ID: ${snapshot.evmChainId} | Block: ${snapshot.substrateBlockNumber} (EVM ${snapshot.evmBlockNumber})`);
@@ -274,9 +523,16 @@ async function main() {
     console.log(`  SN${String(s.netuid).padEnd(2)} ${s.name.padEnd(14)} | ${s.role.padEnd(36)} | taoIn=${String(s.taoIn).padStart(9)} | px=${s.spotPriceTao.toFixed(5)} TAO | emit=${s.taoInEmissionPerBlock.toFixed(4)} | tempo=${s.tempo}`);
   }
   console.log(`Saved -> ${OUT_PATH}`);
+  console.log(`Saved -> ${SNAPSHOT_JS_PATH}`);
 }
 
-main().catch((err) => {
-  console.error("verify-finney failed:", err);
-  process.exit(1);
-});
+const isMain =
+  process.argv[1] !== undefined &&
+  path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+
+if (isMain) {
+  main().catch((err) => {
+    console.error("verify-finney failed:", err);
+    process.exit(1);
+  });
+}
